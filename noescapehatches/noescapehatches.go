@@ -10,8 +10,10 @@
 package noescapehatches
 
 import (
+	"flag"
 	"go/ast"
 	"go/token"
+	"go/types"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,17 +21,24 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
-// New returns the analyzer.
-func New() *analysis.Analyzer {
+// NewAnalyzer returns the analyzer.
+func NewAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
-		Name: "noescapehatches",
-		Doc:  "reports package unsafe, //go:linkname, cgo and code not written in Go, outside the standard library",
+		Name:             "noescapehatches",
+		Doc:              "reports package unsafe, //go:linkname, cgo and code not written in Go, outside the standard library",
+		URL:              "",
+		Flags:            *flag.NewFlagSet("noescapehatches", flag.ContinueOnError),
+		RunDespiteErrors: false,
+		Requires:         nil,
+		ResultType:       nil,
+		FactTypes:        nil,
 		Run: func(pass *analysis.Pass) (any, error) {
 			if isStandard(pass) {
 				return nil, nil
 			}
+			usesCgo := hasCgoRewrite(pass)
 			for _, f := range pass.Files {
-				if !isCgoSupport(pass, f) {
+				if !usesCgo || !isCgoSupport(pass, f) {
 					reportFile(pass, f)
 				}
 			}
@@ -54,13 +63,49 @@ func isStandard(pass *analysis.Pass) bool {
 	return !inModule && !strings.Contains(first, ".")
 }
 
-// isCgoSupport reports whether f is a file cmd/cgo wrote to support a
+// isCgoSupport reports whether f reads as a file cmd/cgo wrote to support a
 // package that imports C, rather than its rewrite of one of the package's
 // own files: its package clause maps to no other file. The import of C is
 // reported in the rewrite, so the unsafe code cgo writes beside it isn't
 // reported again.
+//
+// Any file can claim to be cmd/cgo's output, and the files cmd/cgo writes
+// have no names that set them apart, so the claim is only trusted in a
+// package with a rewrite: then the rewrite's import is reported, and the
+// package fails whatever a file that claims it holds.
 func isCgoSupport(pass *analysis.Pass, f *ast.File) bool {
 	return isFromCgo(f) && pass.Fset.Position(f.Package).Filename == pass.Fset.File(f.Package).Name()
+}
+
+// hasCgoRewrite reports whether a file of the package reads as cmd/cgo's
+// rewrite of a file that imports C: it claims to be cmd/cgo's output, its
+// package clause maps to another file, and it imports unsafe as _, which
+// reportImport reports.
+func hasCgoRewrite(pass *analysis.Pass) bool {
+	for _, f := range pass.Files {
+		if isFromCgo(f) && !isCgoSupport(pass, f) && importsBlankUnsafe(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func importsBlankUnsafe(f *ast.File) bool {
+	for _, imp := range f.Imports {
+		if imp.Path.Value == `"unsafe"` && imp.Name != nil && imp.Name.Name == "_" {
+			return true
+		}
+	}
+	return false
+}
+
+func importsUnsafe(f *ast.File) bool {
+	for _, imp := range f.Imports {
+		if imp.Path.Value == `"unsafe"` {
+			return true
+		}
+	}
+	return false
 }
 
 // isFromCgo reports whether cmd/cgo generated f.
@@ -88,6 +133,56 @@ func reportFile(pass *analysis.Pass, f *ast.File) {
 			pass.Reportf(fn.Pos(), "func %s has no Go body, so its code is assembly or comes from another package through the linker, which no Go check reads; write it in Go", fn.Name.Name)
 		}
 	}
+	if !importsUnsafe(f) {
+		reportUnsafePointer(pass, f)
+	}
+}
+
+// reportUnsafePointer reports the first expression or variable in f whose
+// type is unsafe.Pointer, or has it as its underlying type. A file that
+// doesn't import unsafe can still be given one, as reflect.Value's
+// UnsafePointer method gives one, and convert it to any pointer type. A
+// file that imports unsafe isn't read, since its import is reported, and
+// neither are the file's other uses, so that it is reported once, as an
+// import is.
+func reportUnsafePointer(pass *analysis.Pass, f *ast.File) {
+	found := token.NoPos
+	ast.Inspect(f, func(n ast.Node) bool {
+		if found.IsValid() {
+			return false
+		}
+		if isUnsafePointer(typeOf(pass, n)) {
+			found = n.Pos()
+			return false
+		}
+		return true
+	})
+	if found.IsValid() {
+		pass.Reportf(found, "uses an unsafe.Pointer, which lets code change memory its declarations keep from change, though the file doesn't import unsafe; remove it, or replace the module that needs it")
+	}
+}
+
+// typeOf returns the type of n if it is an expression, or of the variable
+// it declares if it is an identifier that declares one, such as a range
+// variable or one of several results; otherwise nil.
+func typeOf(pass *analysis.Pass, n ast.Node) types.Type {
+	if id, ok := n.(*ast.Ident); ok {
+		if obj := pass.TypesInfo.Defs[id]; obj != nil {
+			return obj.Type()
+		}
+	}
+	if e, ok := n.(ast.Expr); ok {
+		return pass.TypesInfo.TypeOf(e)
+	}
+	return nil
+}
+
+func isUnsafePointer(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	basic, ok := t.Underlying().(*types.Basic)
+	return ok && basic.Kind() == types.UnsafePointer
 }
 
 // reportLinknames reports each //go:linkname directive in group.

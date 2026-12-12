@@ -5,6 +5,7 @@ A Go analyzer that reports the ways code can step outside what the Go compiler c
 ## What it reports
 
 - **An import of `unsafe`.** It lets code change memory that its declarations keep from change, such as another package's unexported fields.
+- **An `unsafe.Pointer` in a file that doesn't import `unsafe`.** Such a file can still be given one, as `reflect.Value`'s `UnsafePointer` method gives one, and convert it to any pointer type. The first expression or variable of that type in the file is reported, once, as an import is.
 - **An import of `C`.** cgo runs C code, which no Go check reads.
 - **A `//go:linkname` directive.** It reaches a declaration another package keeps unexported. Go accepts one only in a file that imports `unsafe`, so that import is reported too.
 - **A function with no Go body.** Its code is assembly, or comes from another package through the linker.
@@ -12,16 +13,16 @@ A Go analyzer that reports the ways code can step outside what the Go compiler c
 
 The standard library's own uses aren't reported, since its code is the language's own implementation. A package counts as the standard library's when it is in no module with a path and its import path's first element has no dot.
 
-cmd/cgo rewrites `import "C"` as `import _ "unsafe"`, the same import a file makes for `//go:linkname`. So in a package that uses cgo, that import is reported as one or the other. The other files cmd/cgo generates aren't reported again.
+cmd/cgo rewrites `import "C"` as `import _ "unsafe"`, the same import a file makes for `//go:linkname`. So in a package that uses cgo, that import is reported as one or the other. The other files cmd/cgo generates aren't reported again. Any file can claim to be cmd/cgo's output, so the claim is trusted only in a package that has a rewrite of an `import "C"`, whose import is always reported: a file that claims it elsewhere is read like any other.
 
 ## Running
 
 ```sh
 go get -tool github.com/ianflanagan1/go-analyzer-no-escape-hatches/cmd/go-analyzer-no-escape-hatches
-go tool go-analyzer-no-escape-hatches -test=false all
+go tool go-analyzer-no-escape-hatches -test=false ./...
 ```
 
-- **The pattern `all`** reads every package the program builds, its dependencies among them; `./...` reads only the project's own.
+- **The pattern `./...`** reads the project's own packages. Each first-party dependency runs the analyzer on its own packages in its own checks, and each third-party one is vetted before it is added, so reading dependencies again with `all` would only repeat that work.
 - **`-test=false`** leaves out test files, which aren't part of the program.
 
 It reads one build: the platform and build tags it runs with. Run it once for each build the program has.

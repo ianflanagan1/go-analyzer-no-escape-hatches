@@ -7,9 +7,9 @@ package main
 import (
 	"golang.org/x/tools/go/analysis/singlechecker"
 
-	"github.com/ianflanagan1/go-analyzer-no-escape-hatches/core/noescapehatches"
+	"github.com/ianflanagan1/go-analyzer-no-escape-hatches/noescapehatches"
 )
 
 func main() {
-	singlechecker.Main(noescapehatches.New())
+	singlechecker.Main(noescapehatches.NewAnalyzer())
 }
